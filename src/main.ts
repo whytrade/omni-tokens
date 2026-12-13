@@ -40,6 +40,7 @@ const tabs = new TabService({
 });
 await tabs.init();
 
+let lastTickAt = Date.now();
 const web = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url));
 const server = createHttpServer({
   tabs,
@@ -50,12 +51,13 @@ const server = createHttpServer({
   },
   corsOrigins: config.corsOrigins,
   log,
+  lastTickAt: () => lastTickAt,
 });
 server.listen(config.port, config.host, () => log.info(`listening on http://${config.host}:${config.port} · escrow ${config.escrow} on chain ${config.chainId}`));
 
 let running: Promise<void> | null = null;
 const timer = setInterval(() => {
-  running ??= tabs.tick().catch((error) => log.error("worker failed", error)).finally(() => { running = null; });
+  running ??= tabs.tick().catch((error) => log.error("worker failed", error)).finally(() => { running = null; lastTickAt = Date.now(); });
 }, config.workerIntervalMs);
 
 async function shutdown() {
