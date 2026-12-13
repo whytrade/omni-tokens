@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { HttpError } from "./errors.ts";
@@ -13,7 +14,12 @@ export type HttpOptions = {
   corsOrigins: string[];
   log: Log;
   now?: () => number;
+  /** When the background worker last finished a pass, in ms. /health fails once this is older than `WORKER_STALE_MS`. */
+  lastTickAt?: () => number;
 };
+
+/** A worker pass that has not finished in this long is stuck: every network call it makes has a timeout well below this. */
+export const WORKER_STALE_MS = 30 * 60_000;
 
 const ID = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -28,11 +34,18 @@ export function createHttpServer(o: HttpOptions): Server {
 
     if (method === "GET" && o.files[path]) {
       const file = o.files[path];
-      response.writeHead(200, { "content-type": file.type, "cache-control": "no-cache" });
-      response.end(await readFile(file.path));
+      const body = await readFile(file.path);
+      const headers: Record<string, string> = { "content-type": file.type, "cache-control": "no-cache" };
+      if (file.type.startsWith("text/html")) Object.assign(headers, pageHeaders(body.toString("utf8")));
+      response.writeHead(200, headers);
+      response.end(body);
       return;
     }
-    if (method === "GET" && path === "/health") return send(response, 200, { ok: true });
+    if (method === "GET" && path === "/health") {
+      if (!o.lastTickAt) return send(response, 200, { ok: true });
+      const workerIdleMs = now() - o.lastTickAt();
+      return send(response, workerIdleMs < WORKER_STALE_MS ? 200 : 503, { ok: workerIdleMs < WORKER_STALE_MS, workerIdleMs });
+    }
 
     if (method === "GET" && path === "/api/config") {
       const tokens = await Promise.all(o.tabs.tokenList().map(async (t) => {
@@ -86,6 +99,7 @@ export function createHttpServer(o: HttpOptions): Server {
   }
 
   return createServer(async (request, response) => {
+    response.setHeader("x-content-type-options", "nosniff");
     const origin = request.headers.origin;
     if (origin && o.corsOrigins.includes(origin)) {
       response.setHeader("access-control-allow-origin", origin);
@@ -102,6 +116,28 @@ export function createHttpServer(o: HttpOptions): Server {
       send(response, 500, { error: { code: "internal", message: "Something went wrong." } });
     }
   });
+}
+
+/**
+ * The web page shows OpenRouter keys and drives a wallet, so it may not be
+ * framed, may only run its own inline script (allowed by hash, so the
+ * policy follows the file), and may only call this server.
+ */
+export function pageHeaders(html: string): Record<string, string> {
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map((m) => `'sha256-${createHash("sha256").update(m[1], "utf8").digest("base64")}'`);
+  const csp = [
+    "default-src 'none'",
+    `script-src ${scripts.join(" ") || "'none'"}`,
+    "style-src 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src https://fonts.gstatic.com",
+    "img-src data:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  return { "content-security-policy": csp, "x-frame-options": "DENY", "referrer-policy": "no-referrer" };
 }
 
 function send(response: ServerResponse, status: number, body: unknown): void {
