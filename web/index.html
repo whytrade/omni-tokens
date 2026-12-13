@@ -134,7 +134,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const OPEN = "0x7d1f50c0", APPROVE = "0x095ea7b3", ALLOWANCE = "0xdd62ed3e", BALANCE = "0x70a08231";
-const REQUEST_CLOSE = "0x6bf5fe6f", FORCE_RELEASE = "0x9bdd7cdb";
+const REQUEST_CLOSE = "0x6bf5fe6f", FORCE_RELEASE = "0x9bdd7cdb", TABS = "0xd0587953";
 const TAB_OPENED = "0x40a7ccdc57a7f4777c3a9cb8c53f5fa4eec8bef2930cb746c5d1bb2d8f634246";
 let config, account, provider, quoteTimer;
 
@@ -156,6 +156,13 @@ function formatUnits(value, decimals, places = 4) {
 }
 const usd = (s) => "$" + Number(s).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const short = (a) => a.slice(0, 6) + "…" + a.slice(-4);
+// Builds DOM nodes. Strings become text nodes, so token symbols and server text never parse as HTML.
+function h(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+const muted = (text) => h("span", { className: "muted" }, text);
 
 async function api(path, init) {
   const res = await fetch(path, { ...init, headers: { "content-type": "application/json" } });
@@ -167,12 +174,15 @@ const rpc = (method, params = []) => provider.request({ method, params });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function say(text, bad = false) { $("status").textContent = text; $("status").className = "status" + (bad ? " bad" : ""); }
 
+const RECEIPT_TIMEOUT_MS = 10 * 60_000;
 async function receipt(hash) {
-  for (;;) {
+  const deadline = Date.now() + RECEIPT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     const r = await rpc("eth_getTransactionReceipt", [hash]);
     if (r) { if (r.status !== "0x1") throw new Error("Transaction reverted."); return r; }
     await sleep(1500);
   }
+  throw new Error(`Transaction ${short(hash)} is not confirmed after 10 minutes. Check it in your wallet, then reload this page.`);
 }
 async function send(to, data) {
   const hash = await rpc("eth_sendTransaction", [{ from: account, to, data }]);
@@ -214,19 +224,19 @@ function updateQuote() {
     const token = selected(), amount = parseUnits($("amount").value, token.decimals);
     $("open").textContent = account ? "Open tab" : "Connect wallet";
     $("open").disabled = !!account;
-    if (!amount) { $("quote").innerHTML = `<span class="muted">Tabs buy ${usd(config.minTabUsd)}–${usd(config.maxTabUsd)} of inference. 1 ${token.symbol} ≈ ${token.priceUsd ? "$" + token.priceUsd : "unpriced"}.</span>`; return; }
+    if (!amount) { $("quote").replaceChildren(muted(`Tabs buy ${usd(config.minTabUsd)}–${usd(config.maxTabUsd)} of inference. 1 ${token.symbol} ≈ ${token.priceUsd ? "$" + token.priceUsd : "unpriced"}.`)); return; }
     try {
       const q = await api(`/api/quote?token=${token.address}&amount=${amount}`);
-      let text = `Buys a <b>${usd(q.limitUsd)}</b> OpenRouter key.`;
-      if (q.capped) text += ` <span class="muted">That is the per-tab cap; the rest comes back when you close.</span>`;
-      if (q.belowMinimum) text = `<span class="muted">That buys ${usd(q.limitUsd)}, below the ${usd(config.minTabUsd)} minimum.</span>`;
+      let parts = ["Buys a ", h("b", {}, usd(q.limitUsd)), " OpenRouter key."];
+      if (q.capped) parts.push(" ", muted("That is the per-tab cap; the rest comes back when you close."));
+      if (q.belowMinimum) parts = [muted(`That buys ${usd(q.limitUsd)}, below the ${usd(config.minTabUsd)} minimum.`)];
       if (account) {
         const balance = BigInt(await rpc("eth_call", [{ to: token.address, data: call(BALANCE, word(account)) }, "latest"]));
-        if (balance < amount) text = `<span class="muted">You hold ${formatUnits(balance, token.decimals)} ${token.symbol}.</span>`;
+        if (balance < amount) parts = [muted(`You hold ${formatUnits(balance, token.decimals)} ${token.symbol}.`)];
         else $("open").disabled = q.belowMinimum;
       }
-      $("quote").innerHTML = text;
-    } catch (e) { $("quote").innerHTML = `<span class="muted">${e.message}</span>`; }
+      $("quote").replaceChildren(...parts);
+    } catch (e) { $("quote").replaceChildren(muted(e.message || String(e))); }
   }, 250);
 }
 
@@ -239,6 +249,7 @@ async function openTab() {
     say("Confirm the lock in your wallet (2 of 3)…");
     const r = await send(config.escrow, call(OPEN, word(token.address), word(randomWord()), uint(amount)));
     const log = r.logs.find((l) => l.address.toLowerCase() === config.escrow && l.topics[0] === TAB_OPENED);
+    if (!log) throw new Error("The lock confirmed but its tab was not found. Reload to see your tabs.");
     const tabId = log.topics[1];
     say("Locked. Waiting for the server to see it…");
     for (let i = 0; ; i++) {
@@ -264,42 +275,65 @@ async function claim(tabId) {
 }
 
 // --- your tabs ---
+/** When the escrow lets the owner force-release a tab whose close was requested, in chain seconds. */
+async function forceReleaseAt(tabId) {
+  const data = await rpc("eth_call", [{ to: config.escrow, data: call(TABS, word(tabId)) }, "latest"]);
+  const closeRequestedAt = BigInt("0x" + data.slice(2 + 64 * 2, 2 + 64 * 3));
+  return closeRequestedAt + BigInt(config.closeTimeoutSeconds);
+}
+async function chainNow() {
+  const block = await rpc("eth_getBlockByNumber", ["latest", false]);
+  return BigInt(block.timestamp);
+}
+
 async function loadTabs() {
   if (!account) return;
   const { tabs } = await api(`/api/tabs?owner=${account}`);
   const root = $("tabs");
-  if (!tabs.length) { root.innerHTML = `<p class="muted">No tabs yet.</p>`; return; }
-  root.innerHTML = "";
+  if (!tabs.length) { root.replaceChildren(h("p", { className: "muted" }, "No tabs yet.")); return; }
+  const closing = tabs.filter((t) => t.state !== "closed" && t.closeRequested);
+  const now = closing.length ? await chainNow().catch(() => 0n) : 0n;
+  // If the chain read fails, fall back to offering the button: the escrow itself still refuses an early release.
+  const releaseAt = new Map(await Promise.all(closing.map(async (t) => [t.id, await forceReleaseAt(t.id).catch(() => 0n)])));
+  const rows = [];
   for (const t of tabs) {
     const d = t.token.decimals ?? 18, sym = t.token.symbol ?? short(t.token.address);
     const state = t.closeRequested && t.state !== "closed" ? "closing" : t.state;
     const pct = Number(t.limitUsd) > 0 ? Math.min(100, (Number(t.usageUsd) / Number(t.limitUsd)) * 100) : 0;
-    const el = document.createElement("div");
-    el.className = "tab";
-    el.innerHTML = `
-      <div class="row" style="justify-content:space-between">
-        <b>${formatUnits(t.locked, d)} ${sym}</b><span class="pill ${state}">${state}</span>
-      </div>
-      <div class="bar"><div style="width:${pct}%"></div></div>
-      <div class="facts muted">
-        <span>${usd(t.usageUsd)} of ${usd(t.limitUsd)} used</span>
-        <span>${t.refunded !== null ? `${formatUnits(t.refunded, d)} ${sym} returned` : `${formatUnits(t.charged, d)} ${sym} charged`}</span>
-        <span class="mono">${t.keyHint ? "sk-or-…" + t.keyHint : short(t.id)}</span>
-      </div>
-      ${t.note ? `<p class="muted" style="font-size:13px;margin-top:6px">${t.note}</p>` : ""}
-      <div class="row" style="margin-top:10px"></div>`;
-    const actions = el.lastElementChild;
+    const fill = h("div");
+    fill.style.width = `${pct}%`;
+    const actions = h("div", { className: "row" });
+    actions.style.marginTop = "10px";
+    const note = t.note ? h("p", { className: "muted" }, t.note) : null;
+    if (note) { note.style.fontSize = "13px"; note.style.marginTop = "6px"; }
+    const head = h("div", { className: "row" }, h("b", {}, `${formatUnits(t.locked, d)} ${sym}`), h("span", { className: `pill ${state}` }, state));
+    head.style.justifyContent = "space-between";
+    const el = h("div", { className: "tab" },
+      head,
+      h("div", { className: "bar" }, fill),
+      h("div", { className: "facts muted" },
+        h("span", {}, `${usd(t.usageUsd)} of ${usd(t.limitUsd)} used`),
+        h("span", {}, t.refunded !== null ? `${formatUnits(t.refunded, d)} ${sym} returned` : `${formatUnits(t.charged, d)} ${sym} charged`),
+        h("span", { className: "mono" }, t.keyHint ? "sk-or-…" + t.keyHint : short(t.id))),
+      note,
+      actions);
     const action = (label, run, ghost = true) => {
-      const b = document.createElement("button");
-      b.textContent = label; if (ghost) b.className = "ghost";
+      const b = h("button", { textContent: label });
+      if (ghost) b.className = "ghost";
       b.onclick = async () => { b.disabled = true; try { await run(); } catch (e) { say(e.message || String(e), true); } loadTabs(); };
       actions.append(b);
     };
     if (t.state === "open" && !t.claimed && !t.closeRequested) action("Get key", () => claim(t.id), false);
     if (t.state !== "closed" && !t.closeRequested) action("Close", () => send(config.escrow, call(REQUEST_CLOSE, word(t.id))));
-    if (t.state !== "closed" && t.closeRequested) action("Force release", () => send(config.escrow, call(FORCE_RELEASE, word(t.id))));
-    root.append(el);
+    if (t.state !== "closed" && t.closeRequested) {
+      // The escrow refuses a force release until the close timeout has passed, so only offer it then.
+      const at = releaseAt.get(t.id);
+      if (at <= now) action("Force release", () => send(config.escrow, call(FORCE_RELEASE, word(t.id))));
+      else actions.append(muted(`Closing. If the server stalls, you can force release after ${new Date(Number(at) * 1000).toLocaleString()}.`));
+    }
+    rows.push(el);
   }
+  root.replaceChildren(...rows);
 }
 
 // --- boot ---
@@ -307,9 +341,9 @@ async function loadTabs() {
   config = await api("/api/config");
   for (const t of config.tokens) $("token").append(new Option(`${t.symbol}${t.priceUsd ? ` · $${Number(Number(t.priceUsd).toPrecision(4))}` : ""}`, t.address));
   const sinkNote = /^0x0{36}dead$/i.test(config.sink) ? "burned" : `sent to ${short(config.sink)}`;
-  $("footer").innerHTML = `Escrow <span class="mono">${short(config.escrow)}</span> on chain ${config.chainId} · charged tokens are ${sinkNote} · ` +
+  $("footer").replaceChildren("Escrow ", h("span", { className: "mono" }, short(config.escrow)), ` on chain ${config.chainId} · charged tokens are ${sinkNote} · ` +
     `${config.markupBps > 10000 ? `${(config.markupBps / 100 - 100).toFixed(1)}% over provider cost` : "at provider cost"} · ` +
-    `force release after ${Math.round(config.closeTimeoutSeconds / 3600)}h · <a href="/skill.md">agent skill</a>`;
+    `force release after ${Math.round(config.closeTimeoutSeconds / 3600)}h · `, h("a", { href: "/skill.md" }, "agent skill"));
   $("token").onchange = updateQuote;
   $("amount").oninput = updateQuote;
   $("connect").onclick = connect;
